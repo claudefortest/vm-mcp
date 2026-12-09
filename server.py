@@ -11,16 +11,14 @@ import argparse, os, shutil, signal, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
 
 from mcp.server.fastmcp import FastMCP
+from mcp.server.transport_security import TransportSecuritySettings
 
 ROOT = Path(os.environ.get("VM_MCP_ROOT", "/")).resolve()  # set to jail file tools
 CWD = Path(os.environ.get("VM_MCP_CWD", Path.home())).resolve()
 MAX_OUT = int(os.environ.get("VM_MCP_MAX_OUT", 50_000))
 
-try:  # tunnels send their own Host header; allow it (auth is token / secret path)
-    from mcp.server.transport_security import TransportSecuritySettings
-    mcp = FastMCP("vm-mcp", transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
-except ImportError:
-    mcp = FastMCP("vm-mcp")
+# Host-header check off: we sit behind a tunnel/proxy and gate access with VM_MCP_TOKEN instead.
+mcp = FastMCP("vm-mcp", transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
 _procs: dict[int, subprocess.Popen] = {}
 
 
@@ -185,23 +183,29 @@ def main():
     if not a.http:
         return mcp.run()
     import uvicorn
-    token, secret = os.environ.get("VM_MCP_TOKEN"), os.environ.get("VM_MCP_PATH")
-    if not (token or secret):
-        sys.exit("HTTP mode needs VM_MCP_PATH (secret URL path, for claude.ai) and/or VM_MCP_TOKEN (bearer)")
-    app = mcp.streamable_http_app()
+    token, app = os.environ.get("VM_MCP_TOKEN"), mcp.streamable_http_app()
+    if not token:
+        sys.exit("set VM_MCP_TOKEN (this server runs arbitrary code; never expose it without one)")
+    prefix = f"/{token}"
+
+    async def deny(send):
+        await send({"type": "http.response.start", "status": 401, "headers": [(b"content-type", b"text/plain")]})
+        await send({"type": "http.response.body", "body": b"unauthorized"})
+
     async def guarded(scope, receive, send):
         if scope["type"] == "http":
-            ok = False
-            if token and dict(scope["headers"]).get(b"authorization", b"").decode() == f"Bearer {token}":
-                ok = True
-            if secret and scope["path"].startswith(f"/{secret}/"):
-                scope = {**scope, "path": scope["path"][len(secret) + 1:]}
-                ok = True
-            if not ok:
-                await send({"type": "http.response.start", "status": 404, "headers": []})
-                return await send({"type": "http.response.body", "body": b"not found"})
+            # claude.ai connectors can't send custom headers, so the secret may live in the URL path:
+            #   https://host/<token>/mcp   (a Bearer header also works for other clients)
+            hdr = dict(scope["headers"]).get(b"authorization", b"").decode()
+            path = scope["path"]
+            if path == prefix or path.startswith(prefix + "/"):
+                scope = {**scope, "path": path[len(prefix):] or "/", "raw_path": None}
+            elif hdr != f"Bearer {token}":
+                return await deny(send)
         await app(scope, receive, send)
-    uvicorn.run(guarded, host=a.host, port=a.port)
+
+    print(f"listening on {a.host}:{a.port}  ->  /{{token}}/mcp", file=sys.stderr)
+    uvicorn.run(guarded, host=a.host, port=a.port, proxy_headers=True, forwarded_allow_ips="*")
 
 
 if __name__ == "__main__":
