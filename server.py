@@ -5,7 +5,7 @@ upload/download via URL, background processes, system info.
 
 Run:
   python server.py                       # stdio (for Claude Desktop / Claude Code)
-  python server.py --http --port 8000    # streamable HTTP at /mcp (set VM_MCP_TOKEN!)
+  VM_MCP_PATH=<random> python server.py --http   # streamable HTTP at /<random>/mcp
 """
 import argparse, os, shutil, signal, subprocess, sys, tempfile, urllib.request
 from pathlib import Path
@@ -16,7 +16,11 @@ ROOT = Path(os.environ.get("VM_MCP_ROOT", "/")).resolve()  # set to jail file to
 CWD = Path(os.environ.get("VM_MCP_CWD", Path.home())).resolve()
 MAX_OUT = int(os.environ.get("VM_MCP_MAX_OUT", 50_000))
 
-mcp = FastMCP("vm-mcp")
+try:  # tunnels send their own Host header; allow it (auth is token / secret path)
+    from mcp.server.transport_security import TransportSecuritySettings
+    mcp = FastMCP("vm-mcp", transport_security=TransportSecuritySettings(enable_dns_rebinding_protection=False))
+except ImportError:
+    mcp = FastMCP("vm-mcp")
 _procs: dict[int, subprocess.Popen] = {}
 
 
@@ -181,14 +185,21 @@ def main():
     if not a.http:
         return mcp.run()
     import uvicorn
-    token, app = os.environ.get("VM_MCP_TOKEN"), mcp.streamable_http_app()
-    if not token and a.host != "127.0.0.1":
-        sys.exit("refusing to bind non-localhost without VM_MCP_TOKEN set")
+    token, secret = os.environ.get("VM_MCP_TOKEN"), os.environ.get("VM_MCP_PATH")
+    if not (token or secret):
+        sys.exit("HTTP mode needs VM_MCP_PATH (secret URL path, for claude.ai) and/or VM_MCP_TOKEN (bearer)")
+    app = mcp.streamable_http_app()
     async def guarded(scope, receive, send):
-        if token and scope["type"] == "http":
-            if dict(scope["headers"]).get(b"authorization", b"").decode() != f"Bearer {token}":
-                await send({"type": "http.response.start", "status": 401, "headers": []})
-                return await send({"type": "http.response.body", "body": b"unauthorized"})
+        if scope["type"] == "http":
+            ok = False
+            if token and dict(scope["headers"]).get(b"authorization", b"").decode() == f"Bearer {token}":
+                ok = True
+            if secret and scope["path"].startswith(f"/{secret}/"):
+                scope = {**scope, "path": scope["path"][len(secret) + 1:]}
+                ok = True
+            if not ok:
+                await send({"type": "http.response.start", "status": 404, "headers": []})
+                return await send({"type": "http.response.body", "body": b"not found"})
         await app(scope, receive, send)
     uvicorn.run(guarded, host=a.host, port=a.port)
 
